@@ -2,6 +2,18 @@
 
 Todas as mudanças relevantes do Fluxo. Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [0.2.8] — 2026-12-16
+
+Tela "EM MANUTENÇÃO — Voltamos em instantes" em tudo.
+
+### Corrigido
+- **"Em manutenção" não era manutenção — era a conta lotada:** cada conta do provedor aceita **2 conexões ao mesmo tempo**, e o provedor revende uma conta de outro painel; quando o limite estoura, ele redireciona pra um vídeo `manutencao.mp4` **com cabeçalho de vídeo normal**. O Fluxo repassava esse vídeo como se fosse o filme. Agora o servidor reconhece o redirect pra manutenção e responde **"provedor lotado"** (503); o player mostra o aviso **"⏳ Provedor lotado agora (limite de conexões da conta) — liberando e tentando de novo…"** e tenta sozinho até liberar, tocando **direto** (sem cair à toa na conversão).
+- **Download gravava o vídeo de manutenção como o filme:** um cache baixado na hora da lotação ficava "pronto" com o vídeo de 606 KB no lugar do filme (aconteceu com o Klaus). Agora nunca grava: cache temporário é cancelado, download permanente espera a conta liberar e continua do byte certo (a retomada confere que o pedaço é do mesmo arquivo e começa no byte esperado — nada de vídeo de manutenção colado no meio). Downloads de filme/episódio com menos de 2 MB (página de erro ou vídeo de manutenção) são apagados sozinhos.
+- **Arquivo baixado que não toca (sumiu ou estava quebrado):** o player desiste dele e toca direto do provedor, em vez de cair na conversão.
+
+### Alterado
+- **Quem assiste tem prioridade sobre o cache:** só **1 cache temporário por vez** (abrir outro título cancela o do anterior); **sair do vídeo cancela** o cache que aquele aparelho tinha começado; e se o provedor estiver lotado na hora do play, os caches em 2º plano são cancelados pra liberar a conta. Antes, cada título testado deixava um filme de ~2 GB baixando em 2º plano, ocupando as 2 conexões da conta — e tudo que você abria depois mostrava "manutenção".
+
 ## [0.2.7] — 2026-12-16
 
 O provedor renumerou o catálogo inteiro e nada mais tocava — "já baixou" com 0 MB.

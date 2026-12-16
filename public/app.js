@@ -750,7 +750,7 @@ const localTcSrc = (file, t) => `/transcode/local?f=${encodeURIComponent(file)}`
 // do que o vídeo toca). Assim que terminar, troca a reprodução pro arquivo local NO MESMO PONTO:
 // a partir daí não depende mais do provedor — acabam os cortes, travadas e "fins" falsos.
 function swapToLocalIfReady() {
-  if (!saveCtx || (saveCtx.type !== 'movie' && saveCtx.type !== 'series') || saveCtx._localSrc) return;
+  if (!saveCtx || (saveCtx.type !== 'movie' && saveCtx.type !== 'series') || saveCtx._localSrc || saveCtx._noLocal) return;
   const d = dlOf(saveCtx.type === 'movie' ? 'movie' : 'series', saveCtx.id);
   if (!d || d.status !== 'done') return;
   saveCtx._localSrc = true;
@@ -777,7 +777,7 @@ function reconnectStream() {
   const kind = saveCtx.type === 'movie' ? 'movie' : 'series';
   // já baixou no servidor? reconecta NO ARQUIVO LOCAL (não depende mais do provedor instável).
   // (antes apontava pra /dl/<arquivo>, rota que não existe → 404 → caía no transcode à toa)
-  const d = dlOf(kind, saveCtx.id), local = d && d.status === 'done';
+  const d = dlOf(kind, saveCtx.id), local = d && d.status === 'done' && !saveCtx._noLocal;   // arquivo local quebrado/sumiu: vai pro provedor
   if (local) saveCtx._localSrc = true;
   let url;
   if (saveCtx._tc) { saveCtx._tcOff = t; url = local ? localTcSrc(d.file, t) : transcodeSrc(t); }   // convertendo: reabre o transcode JÁ no ponto (senão recomeça do zero)
@@ -848,13 +848,24 @@ function startNoVideoWatch() {
 
 // cache TEMPORÁRIO (não cai no meio): após 30s assistindo, baixa pro servidor marcado como auto.
 // o servidor apaga esses sozinho depois de 24h — só os que o usuário clicar pra baixar ficam permanentes.
+// caches temporários que ESTE aparelho começou: se sair do título antes de terminar, cancela (a conta só tem
+// 2 conexões; um filme de 2 GB baixando à toa em 2º plano fazia o provedor mostrar "EM MANUTENÇÃO" no próximo)
+const myAutoCache = new Set();
+function cancelMyAutoCache(keepKey) {
+  for (const k of [...myAutoCache]) {
+    if (k === keepKey) continue;
+    myAutoCache.delete(k);
+    api(`/api/download/cancel-auto?key=${encodeURIComponent(k)}`).catch(() => {});   // o servidor só cancela se ainda estiver baixando
+  }
+}
 function scheduleAutoCache(type, id, ext, name, icon) {
+  cancelMyAutoCache(type + ':' + id);
   clearTimeout(autoCacheT);
   const d = dlOf(type, id);
   if (d && d.status === 'done') return;
   if (d && d.status === 'downloading') { startDLPolling(); return; }   // já está baixando: só acompanha pra trocar pro local quando acabar
   // começa logo (5s, não 30s): quanto antes o arquivo estiver inteiro no servidor, antes paramos de depender do provedor
-  autoCacheT = setTimeout(() => { srvDownload(type, id, ext, name, icon, true).then(() => startDLPolling()); }, 5000);
+  autoCacheT = setTimeout(() => { myAutoCache.add(type + ':' + id); srvDownload(type, id, ext, name, icon, true).then(() => startDLPolling()); }, 5000);
 }
 
 function destroyPlayers() {
@@ -867,6 +878,7 @@ function closePlayer() {
   try { video.pause(); } catch {}
   destroyPlayers();
   clearTimeout(autoCacheT); clearTimeout(noVidT);
+  cancelMyAutoCache(null);   // saiu do vídeo: não segura conexão da conta baixando o que ninguém está vendo
   video.removeAttribute('src'); video.load(); saveCtx = null;
   hideBuffer();
 }
@@ -976,15 +988,33 @@ async function relocateStale() {
   return true;
 }
 
+// Provedor LOTADO: a conta passou do limite de conexões e o provedor mandaria o vídeo "EM MANUTENÇÃO".
+// O servidor já cancelou os caches em 2º plano pra liberar; aqui a gente avisa claro e tenta de novo sozinho.
+function providerBusy() {
+  const ctx = saveCtx; if (!ctx) return;
+  ctx._busyN = (ctx._busyN || 0) + 1;
+  if (ctx._busyN > 6) { showError('⏳ O provedor está lotado (limite de conexões da conta) e não liberou. Feche o Fluxo em outros aparelhos e tente de novo em 1 minuto.'); return; }
+  showBuffer(`⏳ Provedor lotado agora (limite de conexões da conta) — liberando e tentando de novo… (${ctx._busyN}/6)`);
+  setTimeout(() => { if (saveCtx !== ctx) return; ctx._handled = false; retryN = 0; reconnectStream(); }, 3000 + 2000 * ctx._busyN);
+}
+
 async function onVideoError() {
   const code = video.error && video.error.code;
   const isVod = saveCtx && (saveCtx.type === 'movie' || saveCtx.type === 'series');
+  if ((code === 4 || code === 3) && isVod && saveCtx._localSrc && !saveCtx._noLocal && !saveCtx._tc) {
+    // o arquivo BAIXADO não tocou (sumiu, ou é lixo do provedor): esquece ele e toca direto do provedor
+    saveCtx._noLocal = true; saveCtx._localSrc = false; retryN = 0; reconnectStream(); return;
+  }
   if ((code === 4 || code === 3) && isVod && !saveCtx._handled) {
     saveCtx._handled = true;
     const kind = saveCtx.type === 'movie' ? 'movie' : 'series';
     showBuffer('Verificando o conteúdo no provedor…');
-    let ok = false;
-    try { const r = await fetch(`/stream/${kind}/${saveCtx.id}.${saveCtx.ext}`, { headers: { Range: 'bytes=0-1' }, cache: 'no-store' }); ok = r.status >= 200 && r.status < 400; } catch {}
+    let ok = false, st = 0;
+    try { const r = await fetch(`/stream/${kind}/${saveCtx.id}.${saveCtx.ext}`, { headers: { Range: 'bytes=0-1' }, cache: 'no-store' }); st = r.status; ok = st >= 200 && st < 400; } catch {}
+    if (st === 503) return providerBusy();   // conta lotada (o provedor mostraria "EM MANUTENÇÃO"): espera e tenta de novo
+    if (ok && saveCtx._busyN && !saveCtx._directAfterBusy) {   // o erro foi da lotação, que já passou: tenta DIRETO antes de achar que é formato
+      saveCtx._directAfterBusy = true; saveCtx._handled = false; retryN = 0; reconnectStream(); return;
+    }
     if (!ok) {
       if (await relocateStale()) return;   // provedor renumerou o catálogo: acha o mesmo título pelo nome e toca
       showError('🚫 Este título não está mais no catálogo do provedor (o link foi removido). Tente outra versão — as "4K" costumam sumir — ou outro título.');

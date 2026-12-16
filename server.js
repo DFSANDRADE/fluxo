@@ -242,6 +242,18 @@ function looksLikePage(file) {   // arquivo baixado que na verdade é página de
   try { const b = Buffer.alloc(64); const fd = fs.openSync(file, 'r'); const n = fs.readSync(fd, b, 0, 64, 0); fs.closeSync(fd); return /^\s*(<|\{|\[)/.test(b.subarray(0, n).toString('latin1')); } catch { return false; }
 }
 
+// Provedor LOTADO: o painel de cima (o provedor revende uma conta de outro painel) estourou o limite de
+// conexões e redireciona pra um vídeo "EM MANUTENÇÃO" (…/manutencao.mp4), com cabeçalho de vídeo normal.
+// Só dá pra reconhecer pelo endereço final do redirect.
+const isBusyUrl = (u) => /manuten|maintenance/i.test(String(u || ''));
+// libera conexões pra quem está ASSISTINDO: cancela os caches temporários (auto) baixando em 2º plano
+function freeSlotsForPlayback(why) {
+  let n = 0;
+  for (const k in DOWNLOADS) { const r = DOWNLOADS[k]; if (r.auto && r.status === 'downloading') { removeDownload(k); n++; } }
+  if (n) console.log(`[conexões] ${why}: cancelei ${n} cache(s) temporário(s) em 2º plano pra liberar a conta`);
+  return n;
+}
+
 // Repassa um stream (com suporte a Range pra seek em filmes).
 // VOD (opts.resume): o provedor às vezes CORTA a conexão no meio do arquivo. Antes a gente fechava a
 // resposta "limpa" e o navegador achava que o vídeo ACABOU (pulava pro próximo episódio no meio da cena).
@@ -254,10 +266,15 @@ function proxyStream(req, res, upstreamUrl, opts) {
   let gone = false, cur = null, first = false;
   const stop = () => { gone = true; try { cur && cur.destroy(); } catch {} };
   res.on('error', stop); res.on('close', stop); req.on('close', stop);   // cliente fechou: solta o upstream
-  openUpstream(upstreamUrl, headers, (err, up) => {
+  openUpstream(upstreamUrl, headers, (err, up, finalUrl) => {
     if (first) return; first = true;   // openUpstream pode chamar o cb 2x (erro depois da resposta)
     if (err) { if (!res.headersSent) { res.writeHead(502); res.end('upstream error'); } return; }
     if (gone) { try { up.destroy(); } catch {} return; }
+    if (isBusyUrl(finalUrl)) {   // vídeo "EM MANUTENÇÃO" = conta lotada: NÃO repassa como se fosse o conteúdo
+      try { up.resume(); up.destroy(); } catch {}
+      freeSlotsForPlayback('provedor lotado ao tocar');
+      return sendJSON(res, 503, { error: 'provider_busy', msg: 'O provedor está lotado agora (limite de conexões da conta).' });
+    }
     if (opts.resume && isPageResp(up)) {   // VOD: "INVALID_STREAM_ID" vem como HTTP 200 + página HTML
       try { up.resume(); up.destroy(); } catch {}
       if (opts.onInvalid) opts.onInvalid();
@@ -279,11 +296,11 @@ function proxyStream(req, res, upstreamUrl, opts) {
     const reopen = () => setTimeout(() => {
       if (gone) return;
       let once = false;
-      openUpstream(upstreamUrl, { Range: `bytes=${pos}-${end}` }, (e2, u2) => {
+      openUpstream(upstreamUrl, { Range: `bytes=${pos}-${end}` }, (e2, u2, f2) => {
         if (once) return; once = true;
         if (gone) { try { u2 && u2.destroy(); } catch {} return; }
         const c2 = u2 && /bytes\s+(\d+)-/i.exec(u2.headers['content-range'] || '');
-        if (e2 || !u2 || u2.statusCode !== 206 || !c2 || +c2[1] !== pos) {
+        if (e2 || !u2 || u2.statusCode !== 206 || !c2 || +c2[1] !== pos || isBusyUrl(f2)) {   // lotado: não cola o vídeo de manutenção no meio
           try { u2 && u2.destroy(); } catch {}
           if (++tries > 6) { console.error(`[stream] provedor cortou em ${pos}/${end + 1} e não deixou retomar — abortando`); return res.destroy(); }
           return reopen();
@@ -347,6 +364,9 @@ function startDownload({ type, id, ext, name, icon, pv, auto }) {
   const dir = path.join('/dados/midia', subdir);
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
   const abs = path.join(dir, `${sanitize(name)}.${ext}`);
+  if (auto) for (const k in DOWNLOADS) {   // só 1 cache temporário por vez: abriu outro título = o anterior não importa mais
+    const o = DOWNLOADS[k]; if (k !== key && o.auto && o.status === 'downloading') { console.log(`[download] cache de "${o.name}" cancelado (abriu "${name}")`); removeDownload(k); }
+  }
   const rec = DOWNLOADS[key] = { key, type, id, ext, name, icon, file: abs, status: 'downloading', received: 0, total: 0, at: Date.now(), auto: !!auto };
   if (auto) rec.expireAt = Date.now() + AUTO_TTL;
   const url = `${pv.base}/${type === 'series' ? 'series' : 'movie'}/${pv.username}/${pv.password}/${id}.${ext}`;
@@ -368,11 +388,22 @@ function startDownload({ type, id, ext, name, icon, pv, auto }) {
     started = true;   // primeira tentativa começa do zero (sobrescreve .part velho)
     rec.received = have;
     let once = false;
-    openUpstream(url, have > 0 ? { Range: `bytes=${have}-` } : {}, (err, up) => {
+    openUpstream(url, have > 0 ? { Range: `bytes=${have}-` } : {}, (err, up, fu) => {
       if (once) return; once = true;
       if (aborted) { try { up && up.destroy(); } catch {} return; }
+      if (up && isBusyUrl(fu)) {   // conta lotada (vídeo "EM MANUTENÇÃO"): NUNCA grava isso como o filme
+        try { up.resume(); up.destroy(); } catch {}
+        if (auto) { console.log(`[download] ${name}: provedor lotado — cache temporário cancelado (quem assiste tem prioridade)`); try { fs.unlinkSync(tmp); } catch {} rec.error = 'provider_busy'; return fail(); }
+        console.log(`[download] ${name}: provedor lotado — tento de novo em instantes`);
+        fails++; if (fails > 12) { rec.error = 'provider_busy'; return fail(); }
+        return setTimeout(pull, Math.min(5000 * fails, 30000));
+      }
       if (err || !up || up.statusCode >= 400) { try { up && up.resume(); } catch {} return retry(false); }
       if (have > 0 && up.statusCode !== 206) { try { up.destroy(); } catch {} return fail(); }   // provedor não retoma: não finge que terminou
+      if (have > 0) {   // retomada: o pedaço TEM que começar no byte que eu tenho e ser do mesmo arquivo
+        const m0 = /bytes\s+(\d+)-\d+\/(\d+)/i.exec(up.headers['content-range'] || '');
+        if (!m0 || +m0[1] !== have || (rec.total && +m0[2] !== rec.total)) { try { up.resume(); up.destroy(); } catch {} return retry(false); }
+      }
       if (isPageResp(up)) {   // ID não existe mais no provedor: NÃO grava página de erro como se fosse o filme
         try { up.resume(); up.destroy(); } catch {}
         try { fs.unlinkSync(tmp); } catch {}
@@ -422,9 +453,9 @@ function purgeFakeDownloads() {
   for (const k in DOWNLOADS) {
     const r = DOWNLOADS[k]; if (r.status !== 'done') continue;
     let sz; try { sz = fs.statSync(r.file).size; } catch { continue; }
-    if (sz < 1e6 && looksLikePage(r.file)) { try { fs.unlinkSync(r.file); } catch {} delete DOWNLOADS[k]; n++; }
+    if ((r.type === 'movie' || r.type === 'series') ? sz < 2e6 : (sz < 1e6 && looksLikePage(r.file))) { try { fs.unlinkSync(r.file); } catch {} delete DOWNLOADS[k]; n++; }
   }
-  if (n) { saveDLIndex(); console.log(`Downloads falsos (página de erro do provedor) apagados: ${n}`); }
+  if (n) { saveDLIndex(); console.log(`Downloads falsos (página de erro / vídeo de manutenção do provedor) apagados: ${n}`); }
 }
 function cleanupAutoDownloads() {
   purgeFakeDownloads();
@@ -1131,6 +1162,11 @@ const server = http.createServer((req, res) => {
   if (p === '/api/downloads') {
     return sendJSON(res, 200, { items: Object.values(DOWNLOADS).map(cleanRec) });
   }
+  if (p === '/api/download/cancel-auto') {   // só cancela cache TEMPORÁRIO ainda em andamento (nunca apaga um pronto)
+    const r = DOWNLOADS[q.get('key')];
+    if (r && r.auto && r.status === 'downloading') { removeDownload(r.key); return sendJSON(res, 200, { ok: true, cancelled: true }); }
+    return sendJSON(res, 200, { ok: true, cancelled: false });
+  }
   if (p === '/api/download/delete') {
     removeDownload(q.get('key')); return sendJSON(res, 200, { ok: true });
   }
@@ -1305,7 +1341,8 @@ const server = http.createServer((req, res) => {
   // transcode de VOD HEVC/4K->H264 1080p em MP4 fragmentado (pro navegador/celular que não decodifica o original)
   if ((m = p.match(/^\/transcode\/(movie|series)\/(\d+)\.([a-z0-9]+)$/i))) {
     const src = `${pv.base}/${m[1]}/${pv.username}/${pv.password}/${m[2]}.${m[3]}`;
-    return openUpstream(src, {}, (err, up) => {   // checa se existe antes (muito 4K é link morto/404)
+    return openUpstream(src, {}, (err, up, fu) => {   // checa se existe antes (muito 4K é link morto/404)
+      if (!err && up && isBusyUrl(fu)) { try { up.resume(); up.destroy(); } catch {} freeSlotsForPlayback('provedor lotado ao converter'); return sendJSON(res, 503, { error: 'provider_busy' }); }
       const bad = err || !up || !up.statusCode || up.statusCode >= 400 || isPageResp(up);   // página = ID não existe
       try { if (up) { up.resume(); up.destroy(); } } catch {}
       if (bad) { res.writeHead(502); return res.end('conteúdo indisponível no provedor'); }
