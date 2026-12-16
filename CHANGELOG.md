@@ -2,6 +2,19 @@
 
 Todas as mudanças relevantes do Fluxo. Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [0.2.7] — 2026-12-16
+
+O provedor renumerou o catálogo inteiro e nada mais tocava — "já baixou" com 0 MB.
+
+### Corrigido
+- **"Já baixou" com 0 MB e filme que não tocava:** o provedor (painel XUI.one) responde um ID que não existe mais com **HTTP 200 + uma página HTML** ("INVALID_STREAM_ID"). O Fluxo aceitava essa página como se fosse o filme: o download de ~1,6 KB era marcado como **pronto** e o player tentava tocar a página. Agora o servidor reconhece página no lugar de vídeo, responde **404 claro**, o download vira **erro** (nada é gravado) e a conversão recusa o link. Os downloads falsos que já existiam são **apagados sozinhos** (no boot e de hora em hora).
+- **Provedor renumerou o catálogo (todos os IDs mudaram):** histórico, favoritos, "continuar assistindo", "mais vistos" e páginas abertas ficaram apontando pra IDs mortos. Agora:
+  - ao tocar um ID que não existe mais, o player **procura o mesmo título pelo nome** no catálogo novo (ignorando pontuação e o "(ano)" que o provedor também tirou de vários nomes, e mantendo a versão: [L], 4K, ano do remake), **corrige as referências salvas** e toca — retomando do ponto. Episódio é achado pelo número; se o "continuar" antigo não tinha o número, abre a série no catálogo novo pra escolher;
+  - depois de cada atualização do catálogo, o **servidor corrige sozinho** os IDs mortos salvos de **todos os perfis** (com backup do estado antes da primeira correção). Linhas de histórico por episódio são preservadas: só o ID da série é atualizado;
+  - quando aparece um ID morto, o servidor **reconstrói o índice** na hora (no máx. 1x a cada 10 min) em vez de esperar as 6 h normais;
+  - título que saiu do catálogo de verdade mostra aviso claro, sem loop.
+- O "continuar assistindo" de série agora guarda o **número do episódio e a temporada**, pra achar o episódio exato numa próxima renumeração.
+
 ## [0.2.6] — 2026-11-28
 
 Episódios que cortavam no meio, pulavam pro próximo ou voltavam pro começo. Tudo com a mesma raiz: o provedor **derruba a conexão no meio do arquivo** (com frequência, em alguns títulos) e o Fluxo reagia errado a isso.

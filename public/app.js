@@ -497,7 +497,8 @@ const cardFromCont = (c) => {
 function resumeSeriesCont(c) {
   const name = c.name || 'Episódio';
   const ext = c.ext || 'mp4';
-  saveCtx = { type: 'series', id: c.id, sid: c.sid, ext, name, icon: c.icon, resumePos: c.pos || 0 };
+  const em = EPMAP[c.id] || {};
+  saveCtx = { type: 'series', id: c.id, sid: c.sid || em.sid, ext, name, icon: c.icon, resumePos: c.pos || 0, epNum: c.ep ?? em.ep, season: c.season ?? em.season };
   recordWatch('series', c.sid || c.id, name, c.icon, c.sid);
   const d = dlOf('series', c.id);
   const url = (d && d.status === 'done') ? `/local?f=${encodeURIComponent(d.file)}` : `/stream/series/${c.id}.${ext}`;
@@ -884,6 +885,7 @@ function saveProgress() {
   const key = saveCtx.type + ':' + (saveCtx.id || saveCtx.sid);
   // registro limpo: NÃO guarda flags internas (_tc/_tcOff/_handled/resumePos) no "continuar assistindo"
   const base = { type: saveCtx.type, id: saveCtx.id, sid: saveCtx.sid, ext: saveCtx.ext, name: saveCtx.name, icon: saveCtx.icon };
+  if (saveCtx.epNum != null) { base.ep = saveCtx.epNum; base.season = saveCtx.season; }   // p/ reachar o episódio se o provedor renumerar
   const fin = isFinite(video.duration) && video.duration > 0;
   if (saveCtx._tc && !fin) {   // transcode ao vivo: sem duração confiável → guarda pela posição efetiva
     const pos = effPos(); if (pos < 20) return; saveT = now;
@@ -907,6 +909,73 @@ function showError(msg) {
   const m = $('#buffering .buf-msg'); if (m) m.textContent = msg;
 }
 // erro de vídeo: verifica se o conteúdo EXISTE; se não, avisa claro; se existe mas não decodifica, converte; rede → reconecta
+// ---- o provedor RENUMERA o catálogo de vez em quando (todos os IDs mudam) ----
+// Histórico, favoritos, "continuar", mais vistos e páginas abertas ficam com o ID morto. Em vez de
+// "não disponível", acha o mesmo título pelo nome no catálogo novo, corrige as referências salvas e toca.
+function migrateId(kind, oldId, newId) {
+  const o = String(oldId), n = String(newId); if (!o || o === n) return;
+  if (kind === 'movie') {
+    if (CONT['movie:' + o]) { CONT['movie:' + n] = Object.assign({}, CONT['movie:' + o], { id: newId }); delete CONT['movie:' + o]; }
+    WATCHED.forEach(w => { if (w.type === 'movie' && String(w.id) === o) { w.id = newId; w.key = 'movie:' + n; } });
+    FAV.forEach(f => { if (f.type === 'vod' && String(f.id) === o) f.id = newId; });
+    if (HITS['vod:' + o]) { HITS['vod:' + n] = HITS['vod:' + o]; HITS['vod:' + n].item.stream_id = newId; delete HITS['vod:' + o]; }
+  } else {   // id da SÉRIE
+    WATCHED.forEach(w => { if (w.type === 'series' && (String(w.id) === o || String(w.sid) === o)) { w.id = newId; w.sid = newId; w.key = 'series:' + n; } });
+    FAV.forEach(f => { if (f.type === 'series' && String(f.id) === o) f.id = newId; });
+    if (HITS['series:' + o]) { HITS['series:' + n] = HITS['series:' + o]; HITS['series:' + n].item.series_id = newId; delete HITS['series:' + o]; }
+    Object.values(CONT).forEach(c => { if (c.type === 'series' && String(c.sid) === o) c.sid = newId; });
+    Object.values(EPMAP).forEach(e => { if (String(e.sid) === o) e.sid = newId; });
+  }
+  WATCHED = WATCHED.filter((w, i, a) => a.findIndex(x => x.key === w.key) === i);   // sem duplicata pós-migração
+  store.set('cont', CONT); store.set('watched', WATCHED); store.set('fav', FAV); store.set('hits', HITS); store.set('epmap', EPMAP); pushState();
+}
+function migrateEp(oldEp, newEp) {
+  const o = String(oldEp), n = String(newEp); if (o === n) return;
+  if (CONT['series:' + o]) { CONT['series:' + n] = Object.assign({}, CONT['series:' + o], { id: newEp }); delete CONT['series:' + o]; }
+  if (EPMAP[o]) { EPMAP[n] = EPMAP[o]; delete EPMAP[o]; }
+  store.set('cont', CONT); store.set('epmap', EPMAP); pushState();
+}
+let lastReloc = { to: '', at: 0 };   // último ID que eu achei: se ELE também falhar, para (sem loop)
+async function relocateStale() {
+  const ctx = saveCtx; if (!ctx || (ctx.type !== 'movie' && ctx.type !== 'series')) return false;
+  const isMovie = ctx.type === 'movie';
+  if (lastReloc.to === String(ctx.id) && Date.now() - lastReloc.at < 30000) return false;   // o ID que acabei de achar também falhou
+  showBuffer('O provedor mudou o catálogo — procurando este título de novo…');
+  let r = null;
+  try { r = await api(`/api/resolve?type=${isMovie ? 'vod' : 'series'}&name=${encodeURIComponent(ctx.name || '')}&id=${encodeURIComponent(isMovie ? ctx.id : (ctx.sid || ''))}`); } catch {}
+  if (saveCtx !== ctx) return true;   // o usuário já foi pra outro vídeo
+  if (!r || !r.found) return false;
+  if (isMovie) {
+    migrateId('movie', ctx.id, r.id); lastReloc = { to: String(r.id), at: Date.now() };
+    toast('🔄 O provedor mudou o catálogo — achei o filme de novo');
+    playVOD(r.id, r.ext || ctx.ext || 'mp4', ctx.name, ctx.icon || r.icon, ctx.resumePos || 0);
+    return true;
+  }
+  migrateId('series', ctx.sid, r.id);
+  let d = null; try { d = await api(`/api/series?id=${r.id}`); } catch {}
+  if (saveCtx !== ctx) return true;
+  const eps = (d && d.episodes) || {};
+  let list = null, idx = -1;
+  if (ctx.epNum != null) {
+    const seasons = Object.keys(eps).sort((a, b) => (String(a) === String(ctx.season) ? -1 : 0) - (String(b) === String(ctx.season) ? -1 : 0));
+    for (const s of seasons) {
+      const i = (eps[s] || []).findIndex(e => String(e.episode_num) === String(ctx.epNum));
+      if (i >= 0) { list = eps[s]; idx = i; break; }
+    }
+  }
+  if (list) {
+    const ep = list[idx];
+    migrateEp(ctx.id, ep.id); lastReloc = { to: String(ep.id), at: Date.now() };
+    toast('🔄 O provedor mudou o catálogo — achei o episódio de novo');
+    playEpisode(ep, list, idx, ctx.name, ctx.icon || r.icon, r.id, ep.season || ctx.season);
+    return true;
+  }
+  closePlayer();   // não sei qual episódio era: abre a série no catálogo novo pra escolher
+  toast('🔄 O provedor mudou o catálogo — abri a série de novo, escolha o episódio');
+  openSeries({ series_id: r.id, name: r.name, cover: r.icon || ctx.icon });
+  return true;
+}
+
 async function onVideoError() {
   const code = video.error && video.error.code;
   const isVod = saveCtx && (saveCtx.type === 'movie' || saveCtx.type === 'series');
@@ -916,7 +985,11 @@ async function onVideoError() {
     showBuffer('Verificando o conteúdo no provedor…');
     let ok = false;
     try { const r = await fetch(`/stream/${kind}/${saveCtx.id}.${saveCtx.ext}`, { headers: { Range: 'bytes=0-1' }, cache: 'no-store' }); ok = r.status >= 200 && r.status < 400; } catch {}
-    if (!ok) { showError('🚫 Este conteúdo não está disponível no provedor (o link foi removido). Tente outra versão — as "4K" costumam sumir — ou outro título.'); return; }
+    if (!ok) {
+      if (await relocateStale()) return;   // provedor renumerou o catálogo: acha o mesmo título pelo nome e toca
+      showError('🚫 Este título não está mais no catálogo do provedor (o link foi removido). Tente outra versão — as "4K" costumam sumir — ou outro título.');
+      return;
+    }
     // existe, mas o navegador não decodificou (HEVC/4K) → converte no servidor, retomando do ponto
     const t = video.currentTime || saveCtx.resumePos || 0;
     saveCtx._tc = true; saveCtx._tcOff = t;
@@ -964,9 +1037,9 @@ function playEpisode(ep, list, idx, seriesName, bg, seriesId, season) {
   const name = `${seriesName} · E${ep.episode_num} ${ep.title || ''}`;
   const c = CONT['series:' + ep.id]; const resume = c && c.pos ? c.pos : 0;
   const sid = seriesId || ep.series_id;
-  saveCtx = { type: 'series', id: ep.id, sid, ext, name: seriesName, icon: bg, resumePos: resume };
+  saveCtx = { type: 'series', id: ep.id, sid, ext, name: seriesName, icon: bg, resumePos: resume, epNum: ep.episode_num, season: ep.season || season };
   recordWatch('series', ep.series_id || ep.id, seriesName, bg, sid);
-  if (sid) { EPMAP[ep.id] = { sid, season: ep.season || season }; store.set('epmap', EPMAP); }
+  if (sid) { EPMAP[ep.id] = { sid, season: ep.season || season, ep: ep.episode_num }; store.set('epmap', EPMAP); }
   const d = dlOf('series', ep.id);
   const url = (d && d.status === 'done') ? `/local?f=${encodeURIComponent(d.file)}` : `/stream/series/${ep.id}.${ext}`;
   saveCtx._localSrc = !!(d && d.status === 'done');

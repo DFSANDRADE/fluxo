@@ -235,6 +235,13 @@ function passThroughJSON(res, buf) {
   res.end(buf);
 }
 
+// O provedor (XUI.one) responde ID inexistente com HTTP 200 + página HTML "INVALID_STREAM_ID".
+// Vídeo de verdade nunca vem como text/* ou JSON — isso é página de erro, não conteúdo.
+const isPageResp = (up) => /^(text\/|application\/json)/i.test(String(up.headers['content-type'] || ''));
+function looksLikePage(file) {   // arquivo baixado que na verdade é página de erro (HTML/JSON)
+  try { const b = Buffer.alloc(64); const fd = fs.openSync(file, 'r'); const n = fs.readSync(fd, b, 0, 64, 0); fs.closeSync(fd); return /^\s*(<|\{|\[)/.test(b.subarray(0, n).toString('latin1')); } catch { return false; }
+}
+
 // Repassa um stream (com suporte a Range pra seek em filmes).
 // VOD (opts.resume): o provedor às vezes CORTA a conexão no meio do arquivo. Antes a gente fechava a
 // resposta "limpa" e o navegador achava que o vídeo ACABOU (pulava pro próximo episódio no meio da cena).
@@ -251,6 +258,11 @@ function proxyStream(req, res, upstreamUrl, opts) {
     if (first) return; first = true;   // openUpstream pode chamar o cb 2x (erro depois da resposta)
     if (err) { if (!res.headersSent) { res.writeHead(502); res.end('upstream error'); } return; }
     if (gone) { try { up.destroy(); } catch {} return; }
+    if (opts.resume && isPageResp(up)) {   // VOD: "INVALID_STREAM_ID" vem como HTTP 200 + página HTML
+      try { up.resume(); up.destroy(); } catch {}
+      if (opts.onInvalid) opts.onInvalid();
+      return sendJSON(res, 404, { error: 'invalid_stream', msg: 'Este ID não existe mais no provedor (o catálogo mudou).' });
+    }
     const out = {};
     ['content-type', 'content-length', 'accept-ranges', 'content-range'].forEach((k) => {
       if (up.headers[k]) out[k] = up.headers[k];
@@ -361,6 +373,12 @@ function startDownload({ type, id, ext, name, icon, pv, auto }) {
       if (aborted) { try { up && up.destroy(); } catch {} return; }
       if (err || !up || up.statusCode >= 400) { try { up && up.resume(); } catch {} return retry(false); }
       if (have > 0 && up.statusCode !== 206) { try { up.destroy(); } catch {} return fail(); }   // provedor não retoma: não finge que terminou
+      if (isPageResp(up)) {   // ID não existe mais no provedor: NÃO grava página de erro como se fosse o filme
+        try { up.resume(); up.destroy(); } catch {}
+        try { fs.unlinkSync(tmp); } catch {}
+        console.log(`[download] ${name}: provedor diz que o ID ${id} não existe (catálogo mudou) — cancelado`);
+        rec.error = 'invalid_stream'; catalogChanged(pv); return fail();
+      }
       if (!rec.total) {
         const cr = /\/(\d+)\s*$/.exec(up.headers['content-range'] || '');
         rec.total = cr ? +cr[1] : (parseInt(up.headers['content-length'] || '0', 10) || 0);
@@ -379,6 +397,7 @@ function startDownload({ type, id, ext, name, icon, pv, auto }) {
         if (aborted) return;
         let size = 0; try { size = fs.statSync(tmp).size; } catch {}
         if (rec.total && size < rec.total) return retry(size > have);   // veio cortado: retoma do byte onde parou
+        if (size < 1e6 && looksLikePage(tmp)) { try { fs.unlinkSync(tmp); } catch {} rec.error = 'invalid_stream'; return fail(); }   // página de erro disfarçada
         try { fs.renameSync(tmp, abs); rec.received = size; rec.status = 'done'; } catch { rec.status = 'error'; }
         saveDLIndex();
       });
@@ -395,9 +414,20 @@ function removeDownload(key) {
   try { fs.unlinkSync(r.file + '.part'); } catch {}
   delete DOWNLOADS[key]; saveDLIndex();
 }
-const cleanRec = (r) => ({ key: r.key, type: r.type, id: r.id, name: r.name, icon: r.icon, ext: r.ext, file: r.file, status: r.status, received: r.received, total: r.total, auto: !!r.auto, expireAt: r.expireAt || 0 });
+const cleanRec = (r) => ({ key: r.key, type: r.type, id: r.id, name: r.name, icon: r.icon, ext: r.ext, file: r.file, status: r.status, received: r.received, total: r.total, auto: !!r.auto, expireAt: r.expireAt || 0, error: r.error || '' });
 // apaga os caches temporários (auto) vencidos — não toca nos downloads que o usuário pediu
+// downloads "prontos" que na verdade são a página de erro do provedor (bug antigo: 1669 bytes de HTML)
+function purgeFakeDownloads() {
+  let n = 0;
+  for (const k in DOWNLOADS) {
+    const r = DOWNLOADS[k]; if (r.status !== 'done') continue;
+    let sz; try { sz = fs.statSync(r.file).size; } catch { continue; }
+    if (sz < 1e6 && looksLikePage(r.file)) { try { fs.unlinkSync(r.file); } catch {} delete DOWNLOADS[k]; n++; }
+  }
+  if (n) { saveDLIndex(); console.log(`Downloads falsos (página de erro do provedor) apagados: ${n}`); }
+}
 function cleanupAutoDownloads() {
+  purgeFakeDownloads();
   const now = Date.now(); let removed = 0;
   for (const k in DOWNLOADS) {
     const r = DOWNLOADS[k];
@@ -666,9 +696,88 @@ function buildIndex(pv) {
     };
     SEARCHES[pv.id] = out; BUILDING[pv.id] = null; saveIdxCache(pv.id, out);
     console.log(`Índice[${pv.id}] pronto: ${out.vod.length} filmes, ${out.series.length} séries, ${out.live.length} canais`);
+    setImmediate(() => { try { healSavedState(); } catch (e) { console.error('healSavedState:', e.message); } });
     return out;
   })();
   return BUILDING[pv.id];
+}
+
+// O provedor às vezes RENUMERA o catálogo inteiro (todos os IDs mudam, e alguns nomes perdem o "(ano)").
+// Histórico, favoritos, "continuar" e páginas abertas ficam com IDs mortos -> achamos o mesmo título pelo nome.
+const titleKey = (s) => norm(s).replace(/[^a-z0-9\[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
+const noYear = (k) => k.replace(/\b(19|20)\d{2}\b/g, ' ').replace(/\s+/g, ' ').trim();
+const nameIdx = new WeakMap();   // lista do índice -> { exato: Map, semAno: Map } (montado 1x por índice)
+function nameIndex(list) {
+  let ni = nameIdx.get(list); if (ni) return ni;
+  ni = { k0: new Map(), k1: new Map() };
+  for (const it of list) {
+    const a = titleKey(it.name), b = noYear(a);
+    if (!ni.k0.has(a)) ni.k0.set(a, []); ni.k0.get(a).push(it);
+    if (b) { if (!ni.k1.has(b)) ni.k1.set(b, []); ni.k1.get(b).push(it); }
+  }
+  nameIdx.set(list, ni); return ni;
+}
+function resolveByName(list, name, oldId) {
+  const k0 = titleKey(name), k1 = noYear(k0);
+  if (!k0 || !list || !list.length) return null;
+  const ni = nameIndex(list);
+  let c = (ni.k0.get(k0) || []).filter(it => String(it.id) !== oldId);
+  if (!c.length && k1) c = (ni.k1.get(k1) || []).filter(it => String(it.id) !== oldId);
+  if (!c.length) return null;
+  const leg = /\[l\]/.test(k0), uhd = /\b4k\b/.test(k0);   // mantém versão: legendado [L] e 4K iguais ao original
+  const yr = (k) => (k.match(/\b(19|20)\d{2}\b/) || [])[0], y0 = yr(k0);   // remake: "O Rei Leão (1994)" ≠ (2019)
+  const score = (it) => { const k = titleKey(it.name), y = yr(k); return ((/\[l\]/.test(k) === leg) ? 2 : 0) + ((/\b4k\b/.test(k) === uhd) ? 1 : 0) + (y0 && y ? (y === y0 ? 4 : -4) : 0); };
+  c.sort((a, b) => score(b) - score(a));
+  const it = c[0]; return { id: it.id, ext: it.ext, name: it.name, icon: it.icon };
+}
+// Depois de cada índice novo: conserta NO SERVIDOR os IDs mortos salvos de TODOS os perfis
+// (histórico, favoritos, "continuar", mais vistos). Sem isso, série favorita abria página vazia.
+function healSavedState() {
+  const have = { vod: new Set(), series: new Set(), live: new Set() }, lists = { vod: [], series: [], live: [] };
+  for (const k in SEARCHES) for (const t of ['vod', 'series', 'live']) {
+    const L = SEARCHES[k][t] || []; L.forEach(it => have[t].add(String(it.id))); if (L.length > lists[t].length) lists[t] = L;
+  }
+  if (have.vod.size < 1000) return;   // índice vazio/parcial (provedor fora): não mexe em nada
+  const fix = (t, id, name) => (!name || id == null || have[t].has(String(id))) ? null : ((resolveByName(lists[t], name, String(id)) || {}).id ?? null);
+  let files = []; try { files = fs.readdirSync('/dados').filter(f => /^\.fluxo-state(-[\w-]+)?\.json$/.test(f)); } catch {}
+  for (const f of files) {
+    const fp = path.join('/dados', f); let st; try { st = JSON.parse(fs.readFileSync(fp, 'utf8')); } catch { continue; }
+    let n = 0;
+    (st.watched || []).forEach(w => {
+      const t = w.type === 'movie' ? 'vod' : w.type; if (!have[t]) return;
+      if (t === 'series') {   // linha de série costuma ser por EPISÓDIO: só corrige o id da série, não junta nem apaga linha
+        const nid = fix('series', w.sid || w.id, w.name); if (nid != null) { w.sid = nid; n++; }
+        return;
+      }
+      const nid = fix(t, w.id, w.name); if (nid == null) return;
+      w.id = nid; w.key = w.type + ':' + nid; n++;
+    });
+    (st.fav || []).forEach(x => { if (!have[x.type]) return; const nid = fix(x.type, x.id, x.name); if (nid != null) { x.id = nid; n++; } });
+    if (st.hits) for (const key of Object.keys(st.hits)) {
+      const [t, id] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)], h = st.hits[key];
+      if (!have[t] || !h || !h.item) continue;
+      const nid = fix(t, id, h.item.name); if (nid == null) continue;
+      if (t === 'series') h.item.series_id = nid; else h.item.stream_id = nid;
+      const nk = t + ':' + nid; if (st.hits[nk]) st.hits[nk].n = (st.hits[nk].n || 0) + (h.n || 0); else st.hits[nk] = h;
+      delete st.hits[key]; n++;
+    }
+    if (st.cont) for (const key of Object.keys(st.cont)) {
+      const c = st.cont[key];
+      if (c.type === 'movie') { const nid = fix('vod', c.id, c.name); if (nid == null || st.cont['movie:' + nid]) continue; c.id = nid; st.cont['movie:' + nid] = c; delete st.cont[key]; n++; }
+      else if (c.type === 'series' && c.sid != null) { const nid = fix('series', c.sid, c.name); if (nid != null) { c.sid = nid; n++; } }   // ep: o player acha pelo nº
+    }
+    if (!n) continue;
+    try { if (!fs.existsSync(fp + '.antes-renumeracao')) fs.copyFileSync(fp, fp + '.antes-renumeracao'); } catch {}
+    try { fs.writeFileSync(fp, JSON.stringify(st)); console.log(`Estado ${f}: ${n} ID(s) mortos corrigidos pro catálogo novo`); } catch {}
+  }
+}
+const lastCatChange = {};
+function catalogChanged(pv) {   // ID morto = catálogo mudou: reconstrói o índice (no máx. 1x a cada 10 min)
+  const S = sIndex(pv.id);
+  if (Date.now() - (lastCatChange[pv.id] || 0) < 10 * 60 * 1000 || Date.now() - S.at < 10 * 60 * 1000) return;
+  lastCatChange[pv.id] = Date.now();
+  console.log(`Índice[${pv.id}] ID inexistente no provedor — catálogo mudou, reconstruindo…`);
+  buildIndex(pv);
 }
 
 function runSearch(res, pv, q, type, limit, onlyCats) {
@@ -1006,6 +1115,15 @@ const server = http.createServer((req, res) => {
     if (S.at && Date.now() - S.at < INDEX_TTL) return go();
     return buildIndex(pv).then(go).catch(() => sendJSON(res, 200, { ready: false, results: [] }));
   }
+  if (p === '/api/resolve') {   // ?type=vod|series&name=&id=<id morto>  ->  { found, id, ext, name, icon }
+    const type = q.get('type') === 'series' ? 'series' : 'vod';
+    const name = q.get('name') || '', oldId = String(q.get('id') || '');
+    const find = () => resolveByName(sIndex(pv.id)[type], name, oldId);
+    const hit = find(), S = sIndex(pv.id);
+    if (hit || (S.at && Date.now() - S.at < 10 * 60 * 1000)) return sendJSON(res, 200, hit ? Object.assign({ found: true }, hit) : { found: false });
+    return buildIndex(pv).then(() => { const h = find(); sendJSON(res, 200, h ? Object.assign({ found: true }, h) : { found: false }); })
+      .catch(() => sendJSON(res, 200, { found: false }));
+  }
   if (p === '/api/download') {
     const rec = startDownload({ type: q.get('type') || 'movie', id: q.get('id'), ext: q.get('ext'), name: q.get('name'), icon: q.get('icon'), pv, auto: q.get('auto') === '1' });
     return sendJSON(res, 200, { ok: true, item: cleanRec(rec) });
@@ -1188,7 +1306,7 @@ const server = http.createServer((req, res) => {
   if ((m = p.match(/^\/transcode\/(movie|series)\/(\d+)\.([a-z0-9]+)$/i))) {
     const src = `${pv.base}/${m[1]}/${pv.username}/${pv.password}/${m[2]}.${m[3]}`;
     return openUpstream(src, {}, (err, up) => {   // checa se existe antes (muito 4K é link morto/404)
-      const bad = err || !up || !up.statusCode || up.statusCode >= 400;
+      const bad = err || !up || !up.statusCode || up.statusCode >= 400 || isPageResp(up);   // página = ID não existe
       try { if (up) { up.resume(); up.destroy(); } } catch {}
       if (bad) { res.writeHead(502); return res.end('conteúdo indisponível no provedor'); }
       ffmpegTranscode(req, res, src, true, true, parseFloat(q.get('t')) || 0);
@@ -1196,11 +1314,11 @@ const server = http.createServer((req, res) => {
   }
   if ((m = p.match(/^\/stream\/movie\/(\d+)\.([a-z0-9]+)$/i))) {
     const dl = q.get('dl') ? { filename: `${sanitize(q.get('name') || 'filme')}.${m[2]}` } : undefined;
-    return proxyStream(req, res, `${pv.base}/movie/${pv.username}/${pv.password}/${m[1]}.${m[2]}`, Object.assign({ resume: true }, dl));
+    return proxyStream(req, res, `${pv.base}/movie/${pv.username}/${pv.password}/${m[1]}.${m[2]}`, Object.assign({ resume: true, onInvalid: () => catalogChanged(pv) }, dl));
   }
   if ((m = p.match(/^\/stream\/series\/(\d+)\.([a-z0-9]+)$/i))) {
     const dl = q.get('dl') ? { filename: `${sanitize(q.get('name') || 'episodio')}.${m[2]}` } : undefined;
-    return proxyStream(req, res, `${pv.base}/series/${pv.username}/${pv.password}/${m[1]}.${m[2]}`, Object.assign({ resume: true }, dl));
+    return proxyStream(req, res, `${pv.base}/series/${pv.username}/${pv.password}/${m[1]}.${m[2]}`, Object.assign({ resume: true, onInvalid: () => catalogChanged(pv) }, dl));
   }
 
   serveStatic(res, p);
